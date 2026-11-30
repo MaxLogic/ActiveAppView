@@ -638,8 +638,10 @@ object AppsViewMainFrm: TAppsViewMainFrm
       Height = 807
       Align = alClient
       ItemHeight = 21
+      PopupMenu = pmDesktop
       Sorted = True
       TabOrder = 1
+      OnContextPopup = lbDesktopContextPopup
       OnDblClick = lbDesktopDblClick
       OnKeyUp = lbDesktopKeyUp
     end
@@ -819,6 +821,18 @@ object AppsViewMainFrm: TAppsViewMainFrm
         TabOrder = 2
         OnClick = btnMachineOverviewHelpClick
       end
+    end
+  end
+  object pmDesktop: TPopupMenu
+    Left = 736
+    Top = 432
+    object miDesktopLaunchAsAdmin: TMenuItem
+      Caption = 'Launch as &admin'
+      OnClick = miDesktopLaunchAsAdminClick
+    end
+    object miDesktopDelete: TMenuItem
+      Caption = '&Delete'
+      OnClick = miDesktopDeleteClick
     end
   end
   object tmrChatMonitor: TTimer

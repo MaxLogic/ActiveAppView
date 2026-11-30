@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- The Desktop (F6) context menu can delete the selected desktop item or launch it as administrator. Deleting a shortcut removes the shortcut itself.
 - `Scripts\x-mouse-colors.ps1` switches the running MouseBeam axis arms between light and dark without restarting it. Requires the updated MouseBeam executable.
 - Incident history can read user-selected closed Windows performance recordings for the incident window, with per-process CPU, PID/elapsed-time identity, machine-normalized percentages, coverage and invalid-value details, and cancellable background reading. History close never waits for a recording read; reads show timed out at 120 seconds and ignore late results (ACV-072).
 - Machine Overview can keep an opt-in, administrator-only 256 MB WPR memory ring and save qualifying incidents with onset coverage and event-loss details. It waits for other WPR recordings and never requests elevation (ACV-069).

@@ -72,6 +72,9 @@ type
     pnlDesktop: TPanel;
     labDesktopTitle: TStaticText;
     lbDesktop: TListBox;
+    pmDesktop: TPopupMenu;
+    miDesktopDelete: TMenuItem;
+    miDesktopLaunchAsAdmin: TMenuItem;
     pnlDesktopFocusLeft: TPanel;
     pnlDesktopFocusRight: TPanel;
     pnlShortCuts: TPanel;
@@ -116,6 +119,9 @@ type
     procedure lbScriptsKeyUp(Sender: TObject; var Key: Word;
       Shift: TShiftState);
     procedure lbDesktopDblClick(Sender: TObject);
+    procedure lbDesktopContextPopup(aSender: TObject; aMousePos: TPoint; var aHandled: Boolean);
+    procedure miDesktopDeleteClick(aSender: TObject);
+    procedure miDesktopLaunchAsAdminClick(aSender: TObject);
     procedure lbDesktopKeyUp(Sender: TObject; var Key: Word;
       Shift: TShiftState);
     procedure lbShortCutsDblClick(Sender: TObject);
@@ -188,6 +194,7 @@ type
     fStartupProfileWarmupDoneLogged: Integer;
     fWindowTitlePollingIntervalMs: Cardinal;
     fWindowActionSourceListBox: TListBox;
+    fDesktopPopupPath: string;
     fWindowActionTarget: TWindowActionTarget;
     fWindowActionsPopupMenu: TPopupMenu;
     fCloseWindowMenuItem: TMenuItem;
@@ -315,6 +322,7 @@ type
     function TryGetKnownFolderPath(const aFolderId: TGUID; out aPath: string): boolean;
     procedure AddDesktopItemsFromFolder(const aFolder: string; var aItems: TNamedValueArray);
     procedure ActivateDesktopItem;
+    function DesktopItemPath(aIndex: Integer): string;
     procedure ActivateShortCutItem;
   public
     destructor Destroy; override;
@@ -329,6 +337,7 @@ implementation
 
 uses
   System.DateUtils, System.Diagnostics, System.IniFiles, System.IOUtils, System.StrUtils, System.Threading,
+  System.Win.ComObj,
   Winapi.ActiveX, Winapi.KnownFolders, Winapi.MMSystem, Winapi.ShellAPI, Winapi.ShlObj,
   Vcl.Clipbrd,
   AutoFree, maxCallMeLater, maxLogic.AutoStart, maxLogic.IOUtils, maxLogic.StrUtils, maxLogic.Windows.Desktop,
@@ -420,6 +429,8 @@ resourcestring
   rsHarnessSetupCodexTrust = 'Codex asks once to trust new hooks: run /hooks in Codex after setup.';
   rsHarnessSetupFailed = 'Harness setup failed: %s';
   rsLaunchFailed = 'Failed to launch item: %s';
+  rsConfirmDesktopDelete = 'Delete this desktop item?' + sLineBreak + '%s';
+  rsDesktopDeleteFailed = 'Could not delete %s.' + sLineBreak + '%s';
   rsMachineOverviewFreeze = 'Freeze display (Ctrl+E)';
   rsMachineOverviewFullView = 'Full View (Shift+F8)';
   rsMachineOverviewResume = 'Resume display (Ctrl+E)';
@@ -2892,20 +2903,82 @@ begin
   Result := aTargetPath <> '';
 end;
 
+function TAppsViewMainFrm.DesktopItemPath(aIndex: Integer): string;
+begin
+  Result := '';
+  if (aIndex >= 0) and (aIndex < lbDesktop.Items.Count) and
+    (lbDesktop.Items.Objects[aIndex] is TListBoxItemData) then
+    Result := TListBoxItemData(lbDesktop.Items.Objects[aIndex]).Value;
+end;
+
+procedure TAppsViewMainFrm.lbDesktopContextPopup(aSender: TObject; aMousePos: TPoint; var aHandled: Boolean);
+var
+  lIndex: Integer;
+begin
+  if (aMousePos.X = -1) and (aMousePos.Y = -1) then
+    lIndex := lbDesktop.ItemIndex
+  else begin
+    lIndex := lbDesktop.ItemAtPos(aMousePos, True);
+    if lIndex >= 0 then
+      lbDesktop.ItemIndex := lIndex;
+  end;
+
+  fDesktopPopupPath := DesktopItemPath(lIndex);
+  aHandled := fDesktopPopupPath = '';
+  miDesktopLaunchAsAdmin.Enabled := (not aHandled) and (not DirectoryExists(fDesktopPopupPath));
+end;
+
+function DeleteDesktopPath(aOwner: HWND; const aPath: string): Boolean;
+var
+  lAborted: BOOL;
+  lItem: IShellItem;
+  lOperation: IFileOperation;
+  lStatus: HRESULT;
+begin
+  OleCheck(SHCreateItemFromParsingName(PChar(aPath), nil, IID_IShellItem, lItem));
+  OleCheck(CoCreateInstance(CLSID_FileOperation, nil, CLSCTX_INPROC_SERVER, IID_IFileOperation, lOperation));
+  OleCheck(lOperation.SetOwnerWindow(aOwner));
+  OleCheck(lOperation.SetOperationFlags(FOF_ALLOWUNDO or FOF_WANTNUKEWARNING or FOF_NOCONFIRMATION or
+    FOF_NO_CONNECTED_ELEMENTS));
+  OleCheck(lOperation.DeleteItem(lItem, nil));
+  lStatus := lOperation.PerformOperations;
+  if lStatus = HResultFromWin32(ERROR_CANCELLED) then
+    Exit(False);
+  OleCheck(lStatus);
+  OleCheck(lOperation.GetAnyOperationsAborted(lAborted));
+  Result := not lAborted;
+end;
+
+procedure TAppsViewMainFrm.miDesktopDeleteClick(aSender: TObject);
+var
+  lPath: string;
+begin
+  lPath := fDesktopPopupPath;
+  if lPath = '' then
+    Exit;
+  if Vcl.Dialogs.MessageDlg(Format(rsConfirmDesktopDelete, [lPath]), mtConfirmation, [mbYes, mbNo], 0, mbNo) <> mrYes then
+    Exit;
+  try
+    if DeleteDesktopPath(Handle, lPath) then
+      StartAuxListsRefresh;
+  except
+    on E: EOleSysError do
+      Vcl.Dialogs.MessageDlg(Format(rsDesktopDeleteFailed, [lPath, E.Message]), mtWarning, [mbOK], 0);
+  end;
+end;
+
+procedure TAppsViewMainFrm.miDesktopLaunchAsAdminClick(aSender: TObject);
+begin
+  if (fDesktopPopupPath <> '') and (not TryLaunchDesktopItemElevated(fDesktopPopupPath)) then
+    Vcl.Dialogs.MessageDlg(Format(rsLaunchFailed, [fDesktopPopupPath]), mtWarning, [mbOK], 0);
+end;
+
 procedure TAppsViewMainFrm.ActivateDesktopItem;
 var
   lExitCode: Cardinal;
-  lItem: TListBoxItemData;
   lPath: string;
 begin
-  if lbDesktop.ItemIndex < 0 then
-    Exit;
-
-  if not (lbDesktop.Items.Objects[lbDesktop.ItemIndex] is TListBoxItemData) then
-    Exit;
-
-  lItem := TListBoxItemData(lbDesktop.Items.Objects[lbDesktop.ItemIndex]);
-  lPath := lItem.Value;
+  lPath := DesktopItemPath(lbDesktop.ItemIndex);
   if lPath = '' then
     Exit;
 
@@ -3863,6 +3936,44 @@ var
   lWasPruned: Boolean;
 begin
   Result := -1;
+  if SameText(aArg, '--self-test-desktop-popup') then
+  begin
+    lTestForm := TAppsViewMainFrm.CreateNew(nil);
+    try
+      lTestForm.lbDesktop := TListBox.Create(lTestForm);
+      lTestForm.lbDesktop.Parent := lTestForm;
+      lTestForm.miDesktopLaunchAsAdmin := TMenuItem.Create(lTestForm);
+      try
+        lTestForm.lbDesktop.Items.AddObject('App.lnk', TListBoxItemData.Create('C:\Personal\App.lnk'));
+        lTestForm.lbDesktop.Items.AddObject('App.lnk', TListBoxItemData.Create('C:\Public\App.lnk'));
+        lTestForm.lbDesktop.ItemIndex := 0;
+        lTestForm.lbDesktopContextPopup(nil, Point(-1, -1), lHandled);
+        if lHandled or (lTestForm.fDesktopPopupPath <> 'C:\Personal\App.lnk') then
+          raise Exception.Create('Keyboard popup lost its selected desktop path');
+        lMousePos := lTestForm.lbDesktop.ItemRect(1).CenterPoint;
+        lTestForm.lbDesktopContextPopup(nil, lMousePos, lHandled);
+        lTestForm.lbDesktop.ItemIndex := 0;
+        if lHandled or (lTestForm.fDesktopPopupPath <> 'C:\Public\App.lnk') then
+          raise Exception.Create('Mouse popup lost its original desktop path');
+        lTestForm.lbDesktopContextPopup(nil, Point(2, lTestForm.lbDesktop.Height - 5), lHandled);
+        if (not lHandled) or (lTestForm.fDesktopPopupPath <> '') then
+          raise Exception.Create('Empty space retained a desktop target');
+        Writeln('DESKTOP POPUP PASS');
+        Result := 0;
+      except
+        on E: Exception do
+        begin
+          Writeln('SELFTEST FAILED: ' + E.Message);
+          Result := 1;
+        end;
+      end;
+    finally
+      lTestForm.ClearListBoxItemData(lTestForm.lbDesktop);
+      lTestForm.Free;
+    end;
+    Exit;
+  end;
+
   if SameText(aArg, '--self-test-window-filters') then
   begin
     Result := 0;

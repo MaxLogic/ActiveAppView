@@ -16,6 +16,9 @@ function IsLaunchSuccessExitCode(const aExitCode: Cardinal): Boolean;
 function RunLauncherHelperFromCommandLine: Integer;
 function RunLauncherSelfTests(const aArg: string): Integer;
 function TryLaunchPathIsolated(const aPath: string; const aParams: string; out aExitCode: Cardinal): Boolean;
+// Returns after starting the helper. GetLastError describes an immediate failure;
+// the helper owns UAC and reports later errors, except user cancellation.
+function TryLaunchDesktopItemElevated(const aPath: string): Boolean;
 
 implementation
 
@@ -25,6 +28,8 @@ uses
 
 const
   cLaunchHelperArg = '--launch-helper';
+  cLaunchHelperElevatedArg = '--launch-helper-elevated';
+  cLaunchElevatedContractSelfTestArg = '--self-test-launch-elevated-contract';
   cLaunchHelperEnvProbeArg = '--launch-helper-env-probe';
   cLaunchHelperProbeArg = '--launch-helper-probe';
   cLaunchHelperTestFailArg = '--launch-helper-test-fail';
@@ -44,6 +49,71 @@ const
 
 type
   TLaunchMode = (lmMissing, lmDirectory, lmExecutable, lmShellFallback);
+
+resourcestring
+  rsElevatedLaunchFailed = 'Could not run as administrator:%s%s%s%s';
+  rsElevatedLaunchTitle = 'Run as administrator';
+
+procedure InitializeElevatedShellInfo(const aPath: string;
+  out aWorkingDirectory: string; out aInfo: TShellExecuteInfo);
+begin
+  // Leave shortcut metadata to the shell, including embedded arguments and
+  // working directory. Plain files start in their own directory.
+  aWorkingDirectory := '';
+  if not SameText(TPath.GetExtension(aPath), '.lnk') then
+    aWorkingDirectory := ExtractFileDir(aPath);
+  aInfo := Default(TShellExecuteInfo);
+  aInfo.cbSize := SizeOf(TShellExecuteInfo);
+  aInfo.fMask := SEE_MASK_FLAG_NO_UI or SEE_MASK_NOASYNC;
+  aInfo.lpVerb := 'runas';
+  aInfo.lpFile := PChar(aPath);
+  if aWorkingDirectory <> '' then
+    aInfo.lpDirectory := PChar(aWorkingDirectory);
+  aInfo.nShow := SW_SHOWNORMAL;
+end;
+
+function ExecuteElevatedLaunch(const aPath: string): Cardinal;
+var
+  lInfo: TShellExecuteInfo;
+  lWorkingDirectory: string;
+begin
+  if aPath = '' then
+    Exit(ERROR_FILE_NOT_FOUND);
+  if DirectoryExists(aPath) then
+    Exit(ERROR_NOT_SUPPORTED);
+  if not FileExists(aPath) then
+    Exit(ERROR_FILE_NOT_FOUND);
+  if Failed(CoInitializeEx(nil, COINIT_APARTMENTTHREADED or COINIT_DISABLE_OLE1DDE)) then
+    Exit(ERROR_GEN_FAILURE);
+  try
+    InitializeElevatedShellInfo(aPath, lWorkingDirectory, lInfo);
+    if not ShellExecuteEx(@lInfo) then
+    begin
+      Result := GetLastError;
+      if Result = ERROR_SUCCESS then
+        Result := ERROR_GEN_FAILURE;
+      Exit;
+    end;
+    Result := ERROR_SUCCESS;
+  finally
+    CoUninitialize;
+  end;
+end;
+
+function RunLaunchHelperElevated: Integer;
+var
+  lErrorCode: Cardinal;
+  lMessage: string;
+begin
+  lErrorCode := ExecuteElevatedLaunch(ParamStr(2));
+  if (lErrorCode <> ERROR_SUCCESS) and (lErrorCode <> ERROR_CANCELLED) then
+  begin
+    lMessage := Format(rsElevatedLaunchFailed,
+      [sLineBreak, ParamStr(2), sLineBreak, SysErrorMessage(lErrorCode)]);
+    MessageBox(0, PChar(lMessage), PChar(rsElevatedLaunchTitle), MB_OK or MB_ICONERROR or MB_SETFOREGROUND);
+  end;
+  Result := Integer(lErrorCode);
+end;
 
 function ShellFallbackLaunchMode(
   const aPath: string;
@@ -418,6 +488,8 @@ begin
     Exit(RunLaunchHelperProbe);
   if SameText(lMode, cLaunchHelperArg) then
     Exit(RunLaunchHelperExecute);
+  if SameText(lMode, cLaunchHelperElevatedArg) then
+    Exit(RunLaunchHelperElevated);
   if SameText(lMode, cLaunchHelperTestFailArg) then
     Exit(RunLaunchHelperTestFail);
   if SameText(lMode, cLaunchHelperEnvProbeArg) then
@@ -450,21 +522,20 @@ begin
 end;
 
 // aEnvironment = nil lets the helper inherit our environment.
-function TryRunHelperWithEnvironment(
+function TryStartHelperWithEnvironment(
   const aMode: string;
   const aPath: string;
   const aParams: string;
   const aEnvironment: Pointer;
-  out aExitCode: Cardinal): Boolean;
+  out aProcessHandle: THandle): Boolean;
 var
   lCommandLine: string;
   lCreationFlags: Cardinal;
   lProcessInfo: TProcessInformation;
   lStartupInfo: TStartupInfo;
-  lWaitResult: Cardinal;
 begin
+  aProcessHandle := 0;
   lCommandLine := BuildHelperCommandLine(aMode, aPath, aParams);
-  lProcessInfo := Default(TProcessInformation);
   lStartupInfo := Default(TStartupInfo);
   lStartupInfo.cb := SizeOf(TStartupInfo);
   lStartupInfo.dwFlags := STARTF_USESHOWWINDOW;
@@ -485,25 +556,40 @@ begin
     lStartupInfo,
     lProcessInfo);
   if not Result then
+    Exit;
+  aProcessHandle := lProcessInfo.hProcess;
+  CloseHandle(lProcessInfo.hThread);
+end;
+
+function TryRunHelperWithEnvironment(
+  const aMode: string;
+  const aPath: string;
+  const aParams: string;
+  const aEnvironment: Pointer;
+  out aExitCode: Cardinal): Boolean;
+var
+  lProcessHandle: THandle;
+  lWaitResult: Cardinal;
+begin
+  Result := TryStartHelperWithEnvironment(aMode, aPath, aParams, aEnvironment, lProcessHandle);
+  if not Result then
   begin
     aExitCode := cLaunchExitProcessCreateFailed;
     Exit;
   end;
-
   try
-    lWaitResult := WaitForSingleObject(lProcessInfo.hProcess, cLaunchWaitTimeoutMs);
+    lWaitResult := WaitForSingleObject(lProcessHandle, cLaunchWaitTimeoutMs);
     if lWaitResult <> WAIT_OBJECT_0 then
     begin
-      TerminateProcess(lProcessInfo.hProcess, cLaunchExitTimeout);
+      TerminateProcess(lProcessHandle, cLaunchExitTimeout);
       aExitCode := cLaunchExitTimeout;
       Exit(True);
     end;
 
-    GetExitCodeProcess(lProcessInfo.hProcess, aExitCode);
+    GetExitCodeProcess(lProcessHandle, aExitCode);
     Result := True;
   finally
-    CloseHandle(lProcessInfo.hThread);
-    CloseHandle(lProcessInfo.hProcess);
+    CloseHandle(lProcessHandle);
   end;
 end;
 
@@ -527,6 +613,69 @@ end;
 function TryLaunchPathIsolated(const aPath: string; const aParams: string; out aExitCode: Cardinal): Boolean;
 begin
   Result := TryRunHelper(cLaunchHelperArg, aPath, aParams, aExitCode);
+end;
+
+function TryLaunchDesktopItemElevated(const aPath: string): Boolean;
+var
+  lEnvironment: Pointer;
+  lErrorCode: Cardinal;
+  lProcessHandle: THandle;
+begin
+  // Fail closed if we cannot isolate the helper's environment.
+  if not TryCreateCleanEnvironment(lEnvironment, lErrorCode) then
+  begin
+    SetLastError(lErrorCode);
+    Exit(False);
+  end;
+  lErrorCode := ERROR_SUCCESS;
+  try
+    Result := TryStartHelperWithEnvironment(cLaunchHelperElevatedArg, aPath, '', lEnvironment, lProcessHandle);
+    if Result then
+    begin
+      // UAC belongs to the helper. We neither block the form nor impose our
+      // normal five-second helper timeout on a human consent decision.
+      CloseHandle(lProcessHandle);
+    end else begin
+      lErrorCode := GetLastError;
+    end;
+  finally
+    DestroyEnvironmentBlock(lEnvironment);
+  end;
+  SetLastError(lErrorCode);
+end;
+
+function RunLaunchElevatedContractSelfTest: Integer;
+var
+  lInfo: TShellExecuteInfo;
+  lPath: string;
+  lWorkingDirectory: string;
+begin
+  Result := 1;
+  lPath := 'C:\Desktop\Our shortcut.lnk';
+  InitializeElevatedShellInfo(lPath, lWorkingDirectory, lInfo);
+  if (string(lInfo.lpVerb) <> 'runas') or (string(lInfo.lpFile) <> lPath) or
+    (lInfo.lpParameters <> nil) or (lInfo.lpDirectory <> nil) or (lWorkingDirectory <> '') then
+  begin
+    Writeln('SELFTEST FAILED: elevation changes the shortcut or overrides its arguments or working directory');
+    Exit;
+  end;
+  lPath := 'C:\Tools\Our tool.exe';
+  InitializeElevatedShellInfo(lPath, lWorkingDirectory, lInfo);
+  if (string(lInfo.lpVerb) <> 'runas') or (string(lInfo.lpFile) <> lPath) or
+    (lInfo.lpParameters <> nil) or (string(lInfo.lpDirectory) <> 'C:\Tools') or
+    (lWorkingDirectory <> 'C:\Tools') then
+  begin
+    Writeln('SELFTEST FAILED: elevation changes the file or its default working directory');
+    Exit;
+  end;
+  if (ExecuteElevatedLaunch('') <> ERROR_FILE_NOT_FOUND) or
+    (ExecuteElevatedLaunch(ExtractFileDir(ParamStr(0))) <> ERROR_NOT_SUPPORTED) then
+  begin
+    Writeln('SELFTEST FAILED: elevation accepted a missing path or directory');
+    Exit;
+  end;
+  Writeln('SELFTEST PASSED: elevation shell contract');
+  Result := 0;
 end;
 
 function RunLaunchHelperCrashIsolatedSelfTest: Integer;
@@ -841,6 +990,19 @@ end;
 function RunLauncherSelfTests(const aArg: string): Integer;
 begin
   Result := -1;
+  if SameText(aArg, cLaunchElevatedContractSelfTestArg) then
+  begin
+    try
+      Result := RunLaunchElevatedContractSelfTest;
+    except
+      on lException: Exception do
+      begin
+        Writeln(Format('SELFTEST FAILED: %s: %s', [lException.ClassName, lException.Message]));
+        Result := 1;
+      end;
+    end;
+    Exit;
+  end;
   if SameText(aArg, cLaunchClassificationSelfTestArg) then
   begin
     try
