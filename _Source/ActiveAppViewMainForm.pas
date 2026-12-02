@@ -6047,7 +6047,7 @@ end;
 procedure TAppsViewMainFrm.SelectAppsFilter(const aFilter: TAppsFilter);
 const
   // WAVE resources from ConsoleFilterSounds.rc (ElevenLabs Bella voice).
-  cSounds: array[TAppsFilter] of string = ('CONSOLE_FILTER_ALL', 'APPS_FILTER_NEW_MESSAGES',
+  cSounds: array[TAppsFilter] of string = ('APPS_FILTER_ALL', 'APPS_FILTER_NEW_MESSAGES',
     'APPS_FILTER_NON_RESPONSIVE');
 begin
   SetAppsFilter(aFilter);
