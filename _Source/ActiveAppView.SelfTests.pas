@@ -12,7 +12,7 @@ uses
   ActiveAppView.AgentState, ActiveAppView.CaptionOverrideState.SelfTests, ActiveAppView.ChatMonitor,
   ActiveAppView.ConfigCache, ActiveAppView.FocusSound, ActiveAppView.HarnessSetup,
   ActiveAppView.MachineOverview.SelfTests, ActiveAppViewCore, ActiveAppView.Launcher,
-  ActiveAppView.RenameJournal.SelfTests, ActiveAppView.SelectionTrace,
+  ActiveAppView.RenameJournal.SelfTests, ActiveAppView.SelectionTrace, ActiveAppView.UnreadSources,
   ActiveAppViewMainForm, maxLogic.Windows.Desktop;
 
 const
@@ -393,6 +393,10 @@ begin
     Exit;
 
   Result := RunChatMonitorSelfTests(ParamStr(1));
+  if Result <> -1 then
+    Exit;
+
+  Result := RunUnreadSourcesSelfTests(ParamStr(1));
   if Result <> -1 then
     Exit;
 

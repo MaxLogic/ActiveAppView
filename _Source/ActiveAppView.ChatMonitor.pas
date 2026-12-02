@@ -35,10 +35,13 @@ type
         LastSoundPlayed: TDateTime;
       end;
   private
+    fBeeperDatabasePath: string;
+    fBeeperUnreadChecker: TFunc<Boolean>;
     fCancel: TEvent;
     fConfigCache: TConfigCache;
     fEnabled: Boolean;
     fMetadataCache: IMaxCache;
+    fMetadataResolver: TFunc<hWnd, IChatAppMetadata>;
     fMonitoredApps: TDictionary<hWnd, TMonitoredAppState>;
     fOwnConfigCache: Boolean;
     fPwaClosedSound: string;
@@ -47,6 +50,8 @@ type
     fSoundThrottling: TDictionary<string, TDateTime>;
     fUnreadMessageSound: string;
     fUnreadMessageSoundInterval: Integer;
+    fWpnBadgeLoader: TFunc<TDictionary<string, Boolean>, Boolean>;
+    fWpnDatabasePath: string;
 
     class function AnyRuleNeedsMetadata(const aRules: TReviewRuleArray): Boolean; static;
     class function BuildMetadataCacheKey(const aWnd: hWnd; const aPid: Cardinal;
@@ -60,6 +65,13 @@ type
     class function IsUnreadCounterTerminatorChar(aChar: Char): Boolean; static;
     class function ParseCommandLineParams(const aCommandLine: string): string; static;
     function GetMetadataCached(const aWnd: hWnd): IChatAppMetadata;
+    function HasUnreadMessagesForApp(
+      const aCaption: string;
+      const aMetadata: IChatAppMetadata;
+      var aWpnBadgesLoaded: Boolean;
+      aWpnBadges: TDictionary<string, Boolean>;
+      var aBeeperChecked: Boolean;
+      var aBeeperHasUnread: Boolean): Boolean;
     procedure LoadConfiguration(aIni: TMemIniFile);
     function MatchesReviewRule(
       const aAppCaption: string;
@@ -73,6 +85,7 @@ type
     class function ShouldPrefetchMetadataInParallel: Boolean; static;
     function PrefetchMetadataInParallel(
       const aApps: TArray<TChatAppSnapshot>): TArray<IChatAppMetadata>;
+    function ResolveMetadata(const aWnd: hWnd): IChatAppMetadata;
     procedure SetSoundEnabled(const aValue: Boolean);
     function ShouldReviewApp(
       const aAppCaption: string;
@@ -95,8 +108,8 @@ implementation
 uses
   System.DateUtils, System.IOUtils, System.JSON, System.StrUtils,
   Winapi.MMSystem,
-  maxLogic.StrUtils, maxLogic.Windows.Desktop, MaxLogic.Windows.Identity,
-  ActiveAppView.WindowSnapshots, ActiveAppViewCore;
+  AutoFree, maxLogic.StrUtils, maxLogic.Windows.Desktop, MaxLogic.Windows.Identity,
+  ActiveAppView.UnreadSources, ActiveAppView.WindowSnapshots, ActiveAppViewCore;
 
 type
   // Lets the monitor retry a lookup whose helper process failed without discarding what it did learn.
@@ -132,6 +145,7 @@ type
 
 const
   cCommandLineParamsSelfTestArg = '--self-test-chat-monitor-command-line-params';
+  cExternalUnreadSelfTestArg = '--self-test-chat-monitor-external-unread';
   cMetadataCacheNamespace = 'activeappview.chat-monitor.metadata';
   cMetadataCachePolicySelfTestArg = '--self-test-chat-monitor-metadata-cache-policy';
   // Window metadata cannot change while the window's process lives, so entries stay until the window is
@@ -692,6 +706,108 @@ begin
   Writeln('CHAT METADATA CACHE POLICY PASS');
 end;
 
+function RunExternalUnreadSelfTest: Integer;
+var
+  g: TGarbos;
+  lApps: TArray<TChatAppSnapshot>;
+  lBeeperUnread: Boolean;
+  lDir: string;
+  lHasTeamsBadge: Boolean;
+  lIniFile: TMemIniFile;
+  lMaskFileName: string;
+  lMonitor: TChatMonitor;
+  lUnread: TArray<HWND>;
+begin
+  Result := 0;
+  lDir := TPath.Combine(TPath.GetTempPath, 'ActiveAppView.ChatExternal.' + TPath.GetGUIDFileName);
+  TDirectory.CreateDirectory(lDir);
+  lMaskFileName := TPath.Combine(lDir, 'chat-mask.txt');
+  try
+    try
+      TFile.WriteAllText(
+        lMaskFileName,
+        'AppUserModelID=*teams*' + sLineBreak +
+        'filename=*Beeper.exe' + sLineBreak +
+        'AppUserModelID=com.automattic.beeper.desktop',
+        TEncoding.UTF8);
+
+      g := Default(TGarbos);
+      GC(lIniFile, TMemIniFile.Create(TPath.Combine(lDir, 'settings.ini'), TEncoding.UTF8, False), g);
+      lIniFile.WriteBool('ChatMonitor', 'Enabled', True);
+      lIniFile.WriteBool('ChatMonitor', 'SoundEnabled', False);
+      lIniFile.WriteString('ChatMonitor', 'ReviewMaskFile', lMaskFileName);
+
+      GC(lMonitor, TChatMonitor.Create(lIniFile), g);
+      lHasTeamsBadge := True;
+      lBeeperUnread := True;
+      lMonitor.fMetadataResolver :=
+        function(aWnd: hWnd): IChatAppMetadata
+        begin
+          case NativeUInt(aWnd) of
+            200:
+              Result := TChatAppMetadata.Create(
+                'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+                'teams.microsoft.com-EC3AC78B_sgbv0bttxw9p2!App',
+                '--profile-directory="Profile 2"');
+            201:
+              Result := TChatAppMetadata.Create(
+                'C:\Users\pawel\AppData\Local\Programs\BeeperTexts\Beeper.exe',
+                'com.automattic.beeper.desktop',
+                '');
+          else
+            Result := nil;
+          end;
+        end;
+      lMonitor.fWpnBadgeLoader :=
+        function(aTarget: TDictionary<string, Boolean>): Boolean
+        begin
+          aTarget.Clear;
+          if lHasTeamsBadge then
+            aTarget.AddOrSetValue('teams.microsoft.com-EC3AC78B_sgbv0bttxw9p2!App', True);
+          Result := True;
+        end;
+      lMonitor.fBeeperUnreadChecker :=
+        function: Boolean
+        begin
+          Result := lBeeperUnread;
+        end;
+
+      SetLength(lApps, 2);
+      lApps[0].Wnd := HWND(200);
+      lApps[0].Caption := 'Chat | Microsoft Teams';
+      lApps[1].Wnd := HWND(201);
+      lApps[1].Caption := 'Beeper | SeaForest';
+
+      lMonitor.ProcessSnapshot(lApps);
+      lUnread := lMonitor.GetUnreadWindows;
+      if Length(lUnread) <> 2 then
+        raise Exception.CreateFmt('Expected both OEC Teams PWA and Beeper unread, got %d', [Length(lUnread)]);
+
+      lHasTeamsBadge := False;
+      lMonitor.ProcessSnapshot(lApps);
+      lUnread := lMonitor.GetUnreadWindows;
+      if (Length(lUnread) <> 1) or (lUnread[0] <> HWND(201)) then
+        raise Exception.Create('Clearing OEC Teams PWA badge must leave only Beeper unread');
+
+      lBeeperUnread := False;
+      lMonitor.ProcessSnapshot(lApps);
+      if Length(lMonitor.GetUnreadWindows) <> 0 then
+        raise Exception.Create('Clearing Beeper unread must leave zero unread windows');
+
+      Writeln('CHAT EXTERNAL UNREAD PASS');
+    except
+      on lException: Exception do
+      begin
+        Writeln('SELFTEST FAILED: ' + lException.Message);
+        Result := 1;
+      end;
+    end;
+  finally
+    if TDirectory.Exists(lDir) then
+      TDirectory.Delete(lDir, True);
+  end;
+end;
+
 function RunChatMonitorSelfTests(const aArg: string): Integer;
 begin
   if SameText(aArg, '--self-test-chat-unread-snapshot') then
@@ -794,6 +910,17 @@ begin
         Result := 1;
       end;
     end;
+  end else if SameText(aArg, cExternalUnreadSelfTestArg) then
+  begin
+    try
+      Result := RunExternalUnreadSelfTest;
+    except
+      on lException: Exception do
+      begin
+        Writeln(Format('SELFTEST FAILED: %s: %s', [lException.ClassName, lException.Message]));
+        Result := 1;
+      end;
+    end;
   end;
 end;
 
@@ -870,6 +997,8 @@ begin
   fSoundThrottling := TDictionary<string, TDateTime>.Create;
   fOwnConfigCache := True;
   fConfigCache := TConfigCache.Create(ExtractFilePath(ParamStr(0)));
+  fWpnDatabasePath := GetDefaultWpnDatabasePath;
+  fBeeperDatabasePath := GetDefaultBeeperDatabasePath;
 
   lCacheConfig := TMaxCacheConfig.Default;
   lCacheConfig.CaseSensitiveKeys := False;
@@ -1233,6 +1362,62 @@ begin
   Result := False;
 end;
 
+function TChatMonitor.ResolveMetadata(const aWnd: hWnd): IChatAppMetadata;
+begin
+  if Assigned(fMetadataResolver) then
+    Exit(fMetadataResolver(aWnd));
+
+  Result := GetMetadataCached(aWnd);
+end;
+
+function TChatMonitor.HasUnreadMessagesForApp(
+  const aCaption: string;
+  const aMetadata: IChatAppMetadata;
+  var aWpnBadgesLoaded: Boolean;
+  aWpnBadges: TDictionary<string, Boolean>;
+  var aBeeperChecked: Boolean;
+  var aBeeperHasUnread: Boolean): Boolean;
+var
+  lAppId: string;
+begin
+  if HasUnreadMessageCountInCaption(aCaption) then
+    Exit(True);
+
+  if not Assigned(aMetadata) then
+    Exit(False);
+
+  lAppId := Trim(aMetadata.AppUserModelID);
+  if (lAppId <> '') and Assigned(aWpnBadges) then
+  begin
+    if not aWpnBadgesLoaded then
+    begin
+      aWpnBadgesLoaded := True;
+      if Assigned(fWpnBadgeLoader) then
+        fWpnBadgeLoader(aWpnBadges)
+      else
+        LoadWpnUnreadBadges(fWpnDatabasePath, aWpnBadges);
+    end;
+    if aWpnBadges.ContainsKey(lAppId) then
+      Exit(True);
+  end;
+
+  if IsBeeperWindowMetadata(aMetadata.FileName, lAppId) then
+  begin
+    if not aBeeperChecked then
+    begin
+      aBeeperChecked := True;
+      if Assigned(fBeeperUnreadChecker) then
+        aBeeperHasUnread := fBeeperUnreadChecker()
+      else
+        aBeeperHasUnread := HasBeeperUnreadMessages(fBeeperDatabasePath);
+    end;
+    if aBeeperHasUnread then
+      Exit(True);
+  end;
+
+  Result := False;
+end;
+
 function TChatMonitor.PrefetchMetadataInParallel(
   const aApps: TArray<TChatAppSnapshot>): TArray<IChatAppMetadata>;
 var
@@ -1248,7 +1433,7 @@ begin
     if fCancel.WaitFor(0) = wrSignaled then
       Break;
     try
-      lMetadata[lIndex] := GetMetadataCached(aApps[lIndex].Wnd);
+      lMetadata[lIndex] := ResolveMetadata(aApps[lIndex].Wnd);
     except
       lMetadata[lIndex] := nil;
     end;
@@ -1300,6 +1485,10 @@ end;
 
 procedure TChatMonitor.ProcessSnapshot(const aApps: TArray<TChatAppSnapshot>);
 var
+  g: TGarbos;
+  lAppMetadata: IChatAppMetadata;
+  lBeeperChecked: Boolean;
+  lBeeperHasUnread: Boolean;
   lFoundApps: TDictionary<hWnd, TMonitoredAppState>;
   lIndex: Integer;
   lMetadata: TArray<IChatAppMetadata>;
@@ -1308,6 +1497,8 @@ var
   lRequiresMetadata: Boolean;
   lReviewRules: TReviewRuleArray;
   lWnd: hWnd;
+  lWpnBadges: TDictionary<string, Boolean>;
+  lWpnBadgesLoaded: Boolean;
 begin
   if (not fEnabled) or (fCancel.WaitFor(0) = wrSignaled) then
     Exit;
@@ -1320,23 +1511,43 @@ begin
   if fCancel.WaitFor(0) = wrSignaled then
     Exit;
 
+  g := Default(TGarbos);
+  GC(lWpnBadges, TDictionary<string, Boolean>.Create(TFastCaseAwareComparer.OrdinalIgnoreCase), g);
+  lWpnBadgesLoaded := False;
+  lBeeperChecked := False;
+  lBeeperHasUnread := False;
+
   lFoundApps := TDictionary<hWnd, TMonitoredAppState>.Create;
   try
     for lIndex := 0 to High(aApps) do
     begin
       if lRequiresMetadata and (Length(lMetadata) > lIndex) then
+        lAppMetadata := lMetadata[lIndex]
+      else
+        lAppMetadata := nil;
+
+      if not ShouldReviewApp(aApps[lIndex].Caption, lAppMetadata, lReviewRules) then
+        Continue;
+
+      // Caption-only rules still need cached metadata for WPN badge and Beeper unread checks.
+      if (not Assigned(lAppMetadata)) and (not HasUnreadMessageCountInCaption(aApps[lIndex].Caption)) then
       begin
-        if not ShouldReviewApp(aApps[lIndex].Caption, lMetadata[lIndex], lReviewRules) then
-          Continue;
-      end else begin
-        if not ShouldReviewApp(aApps[lIndex].Caption, nil, lReviewRules) then
-          Continue;
+        try
+          lAppMetadata := ResolveMetadata(aApps[lIndex].Wnd);
+        except
+          lAppMetadata := nil;
+        end;
       end;
 
-      lNewState.HasUnreadMessages := HasUnreadMessageCountInCaption(aApps[lIndex].Caption);
-      lNewState.IsPwa := lRequiresMetadata and (Length(lMetadata) > lIndex)
-        and Assigned(lMetadata[lIndex])
-        and SameText(ExtractFileName(lMetadata[lIndex].FileName), 'msedge.exe');
+      lNewState.HasUnreadMessages := HasUnreadMessagesForApp(
+        aApps[lIndex].Caption,
+        lAppMetadata,
+        lWpnBadgesLoaded,
+        lWpnBadges,
+        lBeeperChecked,
+        lBeeperHasUnread);
+      lNewState.IsPwa := Assigned(lAppMetadata)
+        and SameText(ExtractFileName(lAppMetadata.FileName), 'msedge.exe');
 
       if fMonitoredApps.TryGetValue(aApps[lIndex].Wnd, lOldState) then
         lNewState.LastSoundPlayed := lOldState.LastSoundPlayed

@@ -187,6 +187,7 @@
         <DCCReference Include="ActiveAppView.RenameJournal.SelfTests.pas"/>
         <DCCReference Include="ActiveAppView.SelectionTrace.pas"/>
         <DCCReference Include="ActiveAppView.SelfTests.pas"/>
+        <DCCReference Include="ActiveAppView.UnreadSources.pas"/>
         <DCCReference Include="ActiveAppViewCore.pas"/>
         <DCCReference Include="ActiveAppViewMainForm.pas">
             <Form>AppsViewMainFrm</Form>

@@ -5,6 +5,8 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Applications (F1) filter switches (`Ctrl+1` All, `Ctrl+2` New messages, `Ctrl+3` Non-responsive) and the Console `Ctrl+6` Non-responsive filter now play short spoken Bella voice confirmations, and switching to `New messages` immediately triggers a chat-monitor refresh.
+- Chat monitor and the F1 `New messages` filter now detect unread messages for apps that do not include a count in their window title: Windows app badges from the Windows Push Notification database (covering Edge PWAs such as OEC Teams, Google Messages, WhatsApp, and native MSIX/UWP apps) and Beeper Desktop's local `index.db` unread inbox state. `ChatReviewMask.txt` now includes Beeper Desktop rules by default.
 - The Desktop (F6) context menu can delete the selected desktop item or launch it as administrator. Deleting a shortcut removes the shortcut itself.
 - `Scripts\x-mouse-colors.ps1` switches the running MouseBeam axis arms between light and dark without restarting it. Requires the updated MouseBeam executable.
 - Incident history can read user-selected closed Windows performance recordings for the incident window, with per-process CPU, PID/elapsed-time identity, machine-normalized percentages, coverage and invalid-value details, and cancellable background reading. History close never waits for a recording read; reads show timed out at 120 seconds and ignore late results (ACV-072).

@@ -159,6 +159,7 @@ type
     fConfigCache: TConfigCache;
     fConsoleFilter: TConsoleFilter;
     fAppsFilter: TAppsFilter;
+    fAppsFilterAnnouncer: TProc<TAppsFilter>;
     fUnreadWindows: TArray<HWND>;
     fConsoleFilterAnnouncer: TProc<TConsoleFilter>;
     fFocusSoundFileName: string;
@@ -248,6 +249,7 @@ type
     procedure ShowHarnessSetupPlan;
     function MatchesAppsFilter(const aWindow: TWindowSnapshot): Boolean;
     procedure SelectAppsFilter(const aFilter: TAppsFilter);
+    procedure SetAppsFilter(const aFilter: TAppsFilter);
     procedure SetConsoleFilter(const aFilter: TConsoleFilter);
     procedure RunAuxListsRefresh;
     procedure RunChatMonitorSnapshot;
@@ -3998,6 +4000,11 @@ begin
         lTestForm.cbConsoleFilter.ItemIndex := 0;
         lTestForm.cbConsoleFilter.OnChange := lTestForm.ConsoleFilterChange;
         lAnnounced := '';
+        lTestForm.fAppsFilterAnnouncer :=
+          procedure(aFilter: TAppsFilter)
+          begin
+            lAnnounced := 'A:' + IntToStr(Ord(aFilter));
+          end;
         lTestForm.fConsoleFilterAnnouncer :=
           procedure(aFilter: TConsoleFilter)
           begin
@@ -4042,11 +4049,11 @@ begin
         lTestForm.ActiveControl := lTestForm.lbApps;
         lFilterKey := Ord('2');
         lTestForm.FormKeyUp(lTestForm, lFilterKey, [ssCtrl]);
-        if (lFilterKey <> 0) or (lTestForm.cbAppsFilter.ItemIndex <> 1) or
+        if (lFilterKey <> 0) or (lTestForm.cbAppsFilter.ItemIndex <> 1) or (lAnnounced <> 'A:1') or
           (lTestForm.lbApps.Count <> 1) or (lTestForm.GetWnd(lTestForm.lbApps) <> 100) or
           (lTestForm.lbConsole.Count <> 2) then
-          raise Exception.CreateFmt('F1 Ctrl+2: key=%d combo=%d apps=%d selected=%d consoles=%d',
-            [lFilterKey, lTestForm.cbAppsFilter.ItemIndex, lTestForm.lbApps.Count,
+          raise Exception.CreateFmt('F1 Ctrl+2: key=%d combo=%d announced=%s apps=%d selected=%d consoles=%d',
+            [lFilterKey, lTestForm.cbAppsFilter.ItemIndex, lAnnounced, lTestForm.lbApps.Count,
              NativeUInt(lTestForm.GetWnd(lTestForm.lbApps)), lTestForm.lbConsole.Count]);
         lTestForm.fUnreadWindows := [];
         lTestForm.UpdateGui;
@@ -6026,7 +6033,7 @@ begin
   end;
 end;
 
-procedure TAppsViewMainFrm.SelectAppsFilter(const aFilter: TAppsFilter);
+procedure TAppsViewMainFrm.SetAppsFilter(const aFilter: TAppsFilter);
 begin
   fAppsFilter := aFilter;
   if Assigned(cbAppsFilter) then
@@ -6035,6 +6042,21 @@ begin
     NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, cbAppsFilter.Handle, OBJID_CLIENT, CHILDID_SELF);
   end;
   UpdateGui;
+end;
+
+procedure TAppsViewMainFrm.SelectAppsFilter(const aFilter: TAppsFilter);
+const
+  // WAVE resources from ConsoleFilterSounds.rc (ElevenLabs Bella voice).
+  cSounds: array[TAppsFilter] of string = ('CONSOLE_FILTER_ALL', 'APPS_FILTER_NEW_MESSAGES',
+    'APPS_FILTER_NON_RESPONSIVE');
+begin
+  SetAppsFilter(aFilter);
+  if Assigned(fAppsFilterAnnouncer) then
+    fAppsFilterAnnouncer(aFilter)
+  else if cSounds[aFilter] <> '' then
+    PlaySound(PChar(cSounds[aFilter]), HInstance, SND_RESOURCE or SND_ASYNC or SND_NODEFAULT);
+  if (aFilter = afNewMessages) and fChatMonitorConfiguredEnabled and Assigned(fChatMonitor) then
+    StartChatMonitorProcessing;
 end;
 
 procedure TAppsViewMainFrm.AppsFilterChange(Sender: TObject);
@@ -6059,7 +6081,8 @@ procedure TAppsViewMainFrm.SelectConsoleFilter(const aFilter: TConsoleFilter);
 const
   // WAVE resources from ConsoleFilterSounds.rc (ElevenLabs Bella voice).
   cSounds: array[TConsoleFilter] of string = ('CONSOLE_FILTER_ALL', 'CONSOLE_FILTER_IDLE',
-    'CONSOLE_FILTER_WORKING', 'CONSOLE_FILTER_ACTION', 'CONSOLE_FILTER_NON_AGENT', '');
+    'CONSOLE_FILTER_WORKING', 'CONSOLE_FILTER_ACTION', 'CONSOLE_FILTER_NON_AGENT',
+    'APPS_FILTER_NON_RESPONSIVE');
 begin
   SetConsoleFilter(aFilter);
   if Assigned(fConsoleFilterAnnouncer) then
