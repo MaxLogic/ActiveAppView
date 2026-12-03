@@ -1503,6 +1503,9 @@ begin
   aListBox := fWindowActionSourceListBox;
   aTarget := fWindowActionTarget;
   ClearWindowActionTarget;
+  // Every window-action menu command starts here, possibly picked with Enter.
+  if Assigned(aListBox) then
+    SuppressReturnKeyUpIfPressed(aListBox);
   Result := Assigned(aListBox) and TryResolveWindowActionTarget(
     aTarget,
     IsWindowIdentityCurrent,
@@ -5352,6 +5355,37 @@ begin
         begin
           Writeln('SELFTEST FAILED: destroyed popup target switched to the replacement');
           Result := 1;
+        end;
+
+        // The Enter that picks a window-action command must not also bring
+        // the selected window to the front when it is released over the list.
+        if not GetKeyboardState(lSavedKeyState) then
+          RaiseLastOSError;
+        lKeyState := lSavedKeyState;
+        try
+          lKeyState[VK_RETURN] := $80;
+          if not SetKeyboardState(lKeyState) then
+            RaiseLastOSError;
+          if not lTestForm.CaptureWindowActionTarget(lTestListBox) or
+            (not lTestForm.ConsumeWindowActionTarget(lCapturedListBox, lActionTarget)) or
+            (not lTestForm.ShouldConsumeSuppressedReturnKey(lTestListBox, VK_RETURN)) then
+          begin
+            Writeln('SELFTEST FAILED: Enter key-up after a window-action command reached the list');
+            Result := 1;
+          end;
+
+          lKeyState[VK_RETURN] := 0;
+          if not SetKeyboardState(lKeyState) then
+            RaiseLastOSError;
+          if not lTestForm.CaptureWindowActionTarget(lTestListBox) or
+            (not lTestForm.ConsumeWindowActionTarget(lCapturedListBox, lActionTarget)) or
+            lTestForm.ShouldConsumeSuppressedReturnKey(lTestListBox, VK_RETURN) then
+          begin
+            Writeln('SELFTEST FAILED: a window-action command picked without Enter swallowed a later Enter');
+            Result := 1;
+          end;
+        finally
+          SetKeyboardState(lSavedKeyState);
         end;
       finally
         lTestForm.Free;
