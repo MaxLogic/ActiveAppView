@@ -296,6 +296,7 @@ type
     procedure WindowActionListBoxContextPopup(aSender: TObject; aMousePos: TPoint; var aHandled: Boolean);
     function ShouldConsumeSuppressedReturnKey(const aSender: TObject; const aKey: Word): Boolean;
     procedure SuppressNextReturnKey(const aListBox: TListBox);
+    procedure SuppressReturnKeyUpIfPressed(const aListBox: TListBox);
     procedure RemoveWindowFromSnapshots(const aWnd: hWnd);
     procedure RemoveWindowFromListBox(const aListBox: TListBox; const aWnd: hWnd);
     function WindowListName(const aListBox: TListBox): string;
@@ -1709,6 +1710,14 @@ begin
   fSuppressNextReturnUntilTick := GetTickCount64 + cSuppressReturnKeyAfterDialogMs;
 end;
 
+procedure TAppsViewMainFrm.SuppressReturnKeyUpIfPressed(const aListBox: TListBox);
+begin
+  // Menus and dialogs accept Enter on key-down. Its key-up still reaches the
+  // list afterwards, and our Enter key-up handlers would act a second time.
+  if GetKeyState(VK_RETURN) < 0 then
+    SuppressNextReturnKey(aListBox);
+end;
+
 function TAppsViewMainFrm.BuildWindowCaptionOverrideState: TCaptionOverrideState;
 var
   i: Integer;
@@ -2955,24 +2964,32 @@ procedure TAppsViewMainFrm.miDesktopDeleteClick(aSender: TObject);
 var
   lPath: string;
 begin
-  lPath := fDesktopPopupPath;
-  if lPath = '' then
-    Exit;
-  if Vcl.Dialogs.MessageDlg(Format(rsConfirmDesktopDelete, [lPath]), mtConfirmation, [mbYes, mbNo], 0, mbNo) <> mrYes then
-    Exit;
   try
-    if DeleteDesktopPath(Handle, lPath) then
-      StartAuxListsRefresh;
-  except
-    on E: EOleSysError do
-      Vcl.Dialogs.MessageDlg(Format(rsDesktopDeleteFailed, [lPath, E.Message]), mtWarning, [mbOK], 0);
+    lPath := fDesktopPopupPath;
+    if lPath = '' then
+      Exit;
+    if Vcl.Dialogs.MessageDlg(Format(rsConfirmDesktopDelete, [lPath]), mtConfirmation, [mbYes, mbNo], 0, mbNo) <> mrYes then
+      Exit;
+    try
+      if DeleteDesktopPath(Handle, lPath) then
+        StartAuxListsRefresh;
+    except
+      on E: EOleSysError do
+        Vcl.Dialogs.MessageDlg(Format(rsDesktopDeleteFailed, [lPath, E.Message]), mtWarning, [mbOK], 0);
+    end;
+  finally
+    SuppressReturnKeyUpIfPressed(lbDesktop);
   end;
 end;
 
 procedure TAppsViewMainFrm.miDesktopLaunchAsAdminClick(aSender: TObject);
 begin
-  if (fDesktopPopupPath <> '') and (not TryLaunchDesktopItemElevated(fDesktopPopupPath)) then
-    Vcl.Dialogs.MessageDlg(Format(rsLaunchFailed, [fDesktopPopupPath]), mtWarning, [mbOK], 0);
+  try
+    if (fDesktopPopupPath <> '') and (not TryLaunchDesktopItemElevated(fDesktopPopupPath)) then
+      Vcl.Dialogs.MessageDlg(Format(rsLaunchFailed, [fDesktopPopupPath]), mtWarning, [mbOK], 0);
+  finally
+    SuppressReturnKeyUpIfPressed(lbDesktop);
+  end;
 end;
 
 procedure TAppsViewMainFrm.ActivateDesktopItem;
@@ -3635,6 +3652,12 @@ end;
 procedure TAppsViewMainFrm.lbDesktopKeyUp(Sender: TObject; var Key: Word;
   Shift: TShiftState);
 begin
+  if ShouldConsumeSuppressedReturnKey(Sender, Key) then
+  begin
+    Key := 0;
+    Exit;
+  end;
+
   if Key = VK_RETURN then
     ActivateDesktopItem;
 end;
@@ -3903,6 +3926,7 @@ var
   lHandled: Boolean;
   lIndex: Integer;
   lItems: TStringList;
+  lKeyState: TKeyboardState;
   lIdentity: TCaptionOverrideIdentity;
   lObservedIdentity: TCaptionOverrideIdentity;
   lOtherListBox: TListBox;
@@ -3917,6 +3941,8 @@ var
   lRecord: TCaptionOverrideRecord;
   lReplacementWnd: hWnd;
   lResultIndex: Integer;
+  lReturnKey: Word;
+  lSavedKeyState: TKeyboardState;
   lResolvedProcessId: Cardinal;
   lResolvedWnd: hWnd;
   lScripts: TStringArray;
@@ -3960,6 +3986,39 @@ begin
         lTestForm.lbDesktopContextPopup(nil, Point(2, lTestForm.lbDesktop.Height - 5), lHandled);
         if (not lHandled) or (lTestForm.fDesktopPopupPath <> '') then
           raise Exception.Create('Empty space retained a desktop target');
+
+        // The Enter that picks a menu command must not also launch the item normally.
+        // No selection and no popup path, so a missed suppression launches nothing here.
+        lTestForm.lbDesktop.ItemIndex := -1;
+        if not GetKeyboardState(lSavedKeyState) then
+          RaiseLastOSError;
+        lKeyState := lSavedKeyState;
+        try
+          lKeyState[VK_RETURN] := $80;
+          if not SetKeyboardState(lKeyState) then
+            RaiseLastOSError;
+          lTestForm.miDesktopLaunchAsAdminClick(nil);
+          lReturnKey := VK_RETURN;
+          lTestForm.lbDesktopKeyUp(lTestForm.lbDesktop, lReturnKey, []);
+          if lReturnKey <> 0 then
+            raise Exception.Create('Enter key-up after Launch as admin reached the desktop list');
+          lTestForm.miDesktopDeleteClick(nil);
+          lReturnKey := VK_RETURN;
+          lTestForm.lbDesktopKeyUp(lTestForm.lbDesktop, lReturnKey, []);
+          if lReturnKey <> 0 then
+            raise Exception.Create('Enter key-up after Delete reached the desktop list');
+
+          lKeyState[VK_RETURN] := 0;
+          if not SetKeyboardState(lKeyState) then
+            RaiseLastOSError;
+          lTestForm.miDesktopLaunchAsAdminClick(nil);
+          lReturnKey := VK_RETURN;
+          lTestForm.lbDesktopKeyUp(lTestForm.lbDesktop, lReturnKey, []);
+          if lReturnKey <> VK_RETURN then
+            raise Exception.Create('A menu command picked without Enter swallowed a later Enter');
+        finally
+          SetKeyboardState(lSavedKeyState);
+        end;
         Writeln('DESKTOP POPUP PASS');
         Result := 0;
       except
